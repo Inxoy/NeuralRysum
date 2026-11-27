@@ -1,108 +1,139 @@
 # NeuralRysum
 
-A real-time neural instrument: train it on a set of recordings, then play that
-sound from live audio, from MIDI, or with no input at all, with direct control
-over timbre.
+Causal, real-time audio-to-organ resynthesis. Any input (a voice, a guitar, a
+full mix) or MIDI plays the sound of one specific pipe organ, the "Rysum"
+instrument the model was trained on, including its tuning and its room.
 
-- **Split-rate model.** A fast path (64 samples, 1.33 ms) carries what is
-  played; a slow path carries timbre and steers the decoder. Latency depends
-  only on the fast path.
-- **Three sources.** Audio in, MIDI (any tuning, quarter-comma meantone built
-  in), or free generation from a prior.
-- **Timbre control.** An 8-dimensional latent on an XY pad and knobs, plus
-  Brightness / Noisiness / Spread with fixed meaning. OSC out of all of it.
-- **Own inference engine.** Header-only C++, no libtorch, checked sample by
-  sample against PyTorch.
+Version 2 replaces v1's split-rate autoencoder. v1 leaked the input's timbre
+into the output: a voice came out as a noisier voice. v2 closes that path by
+construction. The only link from the input waveform to the output is a small
+set of **voices**, each a fractional MIDI key, a gate and two timers:
 
-Design and open questions: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+```
+audio --> PitchEstimator --> VoiceTracker --> voices (key, gate, ages) --> OrganSynth --> organ
+MIDI  -----------------------------------------------^                        ^
+audio --> slow timbre encoder (z + 3 descriptors, Follow only) ---------------/
+knobs  (z + 3 descriptors, Manual) -------------------------------------------/
+```
 
-**Status.** The code is complete and tested for correctness (causality,
-PyTorch/C++ parity, latency). No model has been trained on real recordings
-yet, so nothing is known about sound quality. The plugin sources type-check
-against JUCE 8.0.4 but have not been built or run in a host yet.
+- **Pitch estimator.** A causal 2-D CNN (17 k parameters) over a multi-window
+  log-frequency spectrum with harmonic stacking. It is trained only on synthetic
+  sounds with random timbre, so it reports pitch and nothing else.
+- **Voice tracker.** Plain code, not learned. It turns salience peaks into up to
+  8 voices and folds them into the organ's range, C2 up to (not including) C6.
+- **Organ synth.** For each voice, a network predicts 511 harmonic amplitudes on
+  key/2 (which covers every rank from 16′ upwards) and 32 noise-band gains.
+  Wavetables play the harmonics, and a learned 2 s room impulse response follows.
+  The synth never sees the input waveform.
+- **Timbre.** An 8-dim latent `z` plus brightness, noisiness and spread. In
+  Manual mode these are fixed knob values. In Follow mode, v1's slow encoder
+  reads them from the input at 23 Hz, one 42.7 ms frame late.
+
+Full description, measurements and integration guide:
+[docs/NeuralRysum_v2_paper.md](docs/NeuralRysum_v2_paper.md). The v1 design is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Results (final models: estimator 40 k steps, synth 150 k steps)
+
+| | v1 | v2 |
+|---|---|---|
+| Level above 5 kHz vs. input (leak test, Manual) | −17.5 dB | **−36.5 dB** |
+| Output for silent input | −55 dBFS, 750 Hz tone | **digital silence** |
+| Notes on the right pitch (Manual) | 98 % | 94 % |
+| Audio-path note detection | – | 9–33 ms (faster for higher notes) |
+| MIDI-path latency | – | 2.7–5.3 ms |
+| Parameters | – | 0.85 M |
+
+Known limits: the lowest octave detects slowly and can make octave errors.
+Repeated notes on the same key merge into one note. Dense mixes are cut down to
+their 8 most salient pitches. The organ has no dynamics, so neither does the
+synth. See Section 7 of the report.
+
+**Where it runs.** The C++ port of v2 lives in the Rysum plugin, where it is the
+stop *Vox humana 8′*. That port has an AVX2 estimator, eight Ambisonics pipe
+sources, per-voice velocity and aftertouch, and takes about 15 % of one core with
+everything on (report, Section 8.5). This repository holds the PyTorch models,
+training, evaluation and the `.nrv2` export for that port. `engine/` and
+`plugin/` here are still the **v1** engine and JUCE plugin, which load `.nrys`
+files.
 
 ## 1. Install
 
 ```
 pip install torch            # for a GPU build see pytorch.org
 pip install -e .[dev]
-pytest                       # needs g++ or clang++ on PATH for the engine tests
+pytest                       # tests/test_v2.py covers v2; the engine tests need g++ or clang++
 ```
 
-## 2. Train
+## 2. Prepare the organ data
 
-Put recordings (wav / flac / aiff, any channel count, ideally 48 kHz) in a
-folder. As with RAVE, think in hours of material, not minutes.
-
-```
-python -m neuralrysum.train --data D:\organ --out runs\rysum
-python -m neuralrysum.train --data D:\organ --out runs\rysum_large --size large
-```
-
-Training resumes from `runs\<name>\last.pt` when started again. Losses go to
-the console and `log.csv`. The first 100k steps are spectral-only; the
-discriminator joins after that (`--warmup_adv`).
-
-## 3. Listen and measure
+The source is a folder of Rysum renders (10 s clips, each with its MIDI note
+list). v2 uses the `pipe` and `registration` clips and measures every note's
+real pitch from the audio, so the synth learns the organ's unequal temperament.
 
 ```
-python -m neuralrysum.infer --ckpt runs\rysum\last.pt --input guitar.wav --out out.wav
-python -m neuralrysum.infer --ckpt runs\rysum\last.pt --free 20 --out free.wav
-python -m neuralrysum.latency --ckpt runs\rysum\last.pt
+python -m neuralrysum.organ_data <rysum_renders> data/rysum_organ_v2 --kinds pipe,registration
 ```
 
-## 4. Export for the plugin
+## 3. Train
+
+The two models are trained separately and meet only at the voice interface.
 
 ```
-python -m neuralrysum.export --ckpt runs\rysum\last.pt --out rysum.nrys --data D:\organ
+# pitch estimator: synthetic data generated on the GPU, no dataset needed (~3.4 h on an RTX 5070)
+python -m neuralrysum.train_pitch --out runs/pitch --steps 40000 --channels 24
+
+# organ synth: trained on ground-truth voices from the MIDI note lists
+python -m neuralrysum.train_synth --data data/rysum_organ_v2 --out runs/synth --warmup_adv 40000
 ```
 
-`--data` analyses the dataset so the latent knobs follow its main axes of
-variation. Leave it out for raw latent dimensions.
+The synth trains for 150 k steps by default. It uses a spectral loss only until
+`--warmup_adv`; after that, a multi-resolution STFT discriminator joins.
 
-## 5. Build the plugin (Windows)
-
-Needs Visual Studio 2022 (Desktop development with C++), CMake and Git.
+## 4. Render and evaluate
 
 ```
-cd plugin
-cmake -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
+python -m neuralrysum.v2 --pitch runs/pitch/last.pt --synth runs/synth/last.pt --in in.wav --out out.wav [--follow]
+python scripts/leak_test.py --data data/rysum_organ_v2 --ckpt runs/synth/last.pt --pitch runs/pitch/last.pt --detail
+python scripts/render_compare.py input.wav out_dir --pitch runs/pitch/last.pt --synth runs/synth/last.pt
 ```
 
-Copy `plugin\build\NeuralRysum_artefacts\Release\VST3\NeuralRysum.vst3` to
-`C:\Program Files\Common Files\VST3`, rescan in Reaper, insert it on a track
-and press **Load model...**. A standalone app is built next to it.
+The leak test sends a sawtooth, sung vowels and a plucked string through the
+model in Manual and in Follow mode. It reports how much of the input's spectrum
+and top end survives.
 
-Run the host at 48 kHz (the model's rate). For zero added latency use a block
-size that is a multiple of 64. The build uses AVX2.
+## 5. Export for the C++ engine
 
-JUCE is downloaded during configuration; it is licensed AGPLv3 or commercially.
+```
+python -m neuralrysum.export_v2 --pitch runs/pitch/last.pt --synth runs/synth/last.pt --data data/rysum_organ_v2 --out vox.nrv2
+python scripts/make_v2_reference.py --pitch runs/pitch/last.pt --synth runs/synth/last.pt --model vox.nrv2 --out vox_ref.bin
+```
 
-## Plugin controls
-
-| Control | What it does |
-|---|---|
-| Source | Audio, MIDI, Audio + MIDI, Free |
-| Timbre | Manual (knobs set the timbre) or Follow input (knobs are offsets) |
-| XY pad, Latent 3-8 | Position in the learned timbre space, in standard deviations |
-| Brightness, Noisiness, Spread | Explicit descriptors, roughly -1 .. 1 |
-| Glide | Smoothing of all timbre controls |
-| Temperature | Free mode: how much the prior wanders (0 = deterministic) |
-| Model noise | Level of the noise the decoder shapes into wind and chiff |
-| MIDI breath | Noise mixed into the MIDI exciter |
-| Tuning, Meantone root, A4 | Equal or quarter-comma meantone for MIDI |
-| OSC out, OSC port | Sends `/neuralrysum/cond` (8 latents + 3 descriptors) to localhost |
-| Capture followed timbre | Copies the timbre being followed onto the knobs |
+The `.nrv2` file (about 3.4 MB) contains all weights, the config, the harmonic
+phases, the log-bin tables, the Manual timbre and the PCA axes of `z`. The
+reference vectors let a port check itself against `V2.transfer` (audio) and
+`V2.midi` (MIDI).
 
 ## Layout
 
 ```
-neuralrysum/   model, training, export, offline tools (PyTorch)
-engine/        real-time C++ engine (header-only) and its command line harness
-plugin/        JUCE plugin (VST3 + standalone)
-tests/         causality, parity, latency, tuning and training tests
-docs/          architecture and open questions
+neuralrysum/
+  pitch.py, pitch_data.py, train_pitch.py    v2 pitch estimator and its synthetic data
+  synth.py, organ_data.py, train_synth.py    v2 organ synth and its dataset
+  v2.py, export_v2.py                        v2 end-to-end model, tracker and .nrv2 export
+  model.py, train.py, export.py, infer.py    v1 split-rate model (its encoder is v2's timbre path)
+scripts/       leak test, comparison renders, reference vectors, data helpers
+engine/        v1 real-time C++ engine (header-only)
+plugin/        v1 JUCE plugin (VST3 + standalone)
+tests/         v2 tests, v1 causality / parity / latency tests
+docs/          v2 technical report, v1 architecture
 ```
 
-Engine benchmark: build `engine/` with CMake, then `nrys_cli bench model.nrys`.
+## v1 (legacy)
+
+v1 is a split-rate autoencoder with a fast path every 64 samples and a slow
+timbre latent. It supports audio, MIDI and free generation, and comes with its
+own engine and plugin in this repository. It is kept for reference and because
+v2 reuses its timbre encoder. Train with `python -m neuralrysum.train`, export
+with `python -m neuralrysum.export`, then build `plugin/` with CMake and Visual
+Studio 2022. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
