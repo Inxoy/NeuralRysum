@@ -1,0 +1,309 @@
+% AIMC 2027 research paper submission (double-blind).
+% Compile with pdflatex + biber (Overleaf and latexmk do this automatically).
+% Set \anontrue for the submission and \anonfalse for the camera-ready version.
+
+\documentclass{aimc2027}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, urlcolor=blue, linkcolor=black, citecolor=black}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{tabularx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage{cleveref}
+
+\addbibresource{references.bib}
+
+\newif\ifanon
+\anontrue % submission: true; camera-ready: false
+
+\ifanon
+  \newcommand{\sysname}{the system}
+  \newcommand{\Sysname}{The system}
+\else
+  \newcommand{\sysname}{NeuralRysum}
+  \newcommand{\Sysname}{NeuralRysum}
+\fi
+
+\newcommand{\vone}{v1}
+\newcommand{\vtwo}{v2}
+\newcommand{\dB}{\,dB}
+\newcommand{\ms}{\,ms}
+
+\title{Keys, Not Codes: A Timbre-Blind Pitch Bottleneck for Causal\\Audio-to-Organ Resynthesis, Compared with DDSP, RAVE and BRAVE}
+
+\ifanon
+\author{Anonymous Author(s)}
+\else
+\author{%
+  Author Name \\
+  Affiliation \\
+  Address \\
+  \texttt{email} \\
+}
+\fi
+
+\begin{document}
+
+\twocolumn[%
+  \maketitle
+  \begin{abstract}
+    We present a causal, real-time system that makes one specific pipe organ play arbitrary audio input or MIDI, and compare it analytically with DDSP, RAVE and BRAVE.
+    An earlier split-rate autoencoder with a fast learned code every 64 samples leaked the input's timbre: a sung voice came out as a noisier voice, and four training-side fixes did not close the leak.
+    The redesign (\vtwo) removes the path by construction. The only link from input waveform to output is up to eight symbolic voices (a fractional key, a gate and two timers), produced by a 17\,k-parameter pitch estimator trained only on synthetic sounds with random timbre.
+    A harmonic-plus-noise organ synthesiser with 511 partials on half the key frequency and a learned room renders the voices.
+    On a leak test with non-organ inputs, \vtwo{} removes 36.5\dB{} of the input's energy above 5\,kHz, against 17.5\dB{} for the autoencoder; silent input gives digital silence.
+    Detection latency is 9--33\ms{} depending on pitch, against about 10\ms{} reported for BRAVE, and the whole model has 0.85\,M parameters.
+    We argue that for single-instrument resynthesis the width of the input channel, not the training objective, decides whether input timbre leaks, and we propose a protocol for a head-to-head evaluation.
+  \end{abstract}%
+]
+
+% Workaround for aimc2027.cls (Nov 2026): without any \thanks, \aimcnotice
+% expands the empty token register \@aimcthanks and LaTeX stops with
+% "File ended while scanning text of \@aimcthanks". Remove this line if an
+% author \thanks{} footnote is added.
+\makeatletter\gdef\@aimcthanks{}\makeatother
+\aimcnotice
+
+\section{Introduction}
+\label{sec:intro}
+
+The task is causal, real-time resynthesis: any input (a voice, a guitar, a full mix, or MIDI from a keyboard) should come out as one specific pipe organ, including its tuning and its room. The input decides \emph{which} notes sound and \emph{when}; \emph{how} they sound must come from the model alone. The system runs as an audio plug-in insert, so it must be causal, add only a few milliseconds of structural delay, and let the player steer the timbre.
+
+Three published systems span the design space of neural timbre transfer.
+DDSP \citep{engel2020ddsp} drives a differentiable harmonic-plus-noise synthesiser from interpretable controls.
+RAVE \citep{caillon2021rave} is a variational waveform autoencoder with a learned, continuous latent, and is widely used in musical practice.
+BRAVE \citep{caspe2025brave} redesigns RAVE for instrumental latency.
+
+Our own first version (\vone) sat between RAVE and BRAVE: a split-rate autoencoder with a 12-dimensional fast code every 64 samples (1.33\ms) and an 8-dimensional slow timbre latent. It failed at the task in a specific way: it re-rendered the input rather than replacing it. This paper describes the redesign (\vtwo) and makes three contributions:
+\begin{enumerate}
+  \item a causal audio-to-organ system whose input channel is symbolic and therefore cannot carry timbre;
+  \item a leak test that measures how much of a non-organ input survives, with results for both versions;
+  \item a structural comparison with DDSP, RAVE and BRAVE, separating measured, published and inferred figures, and a protocol for a head-to-head study.
+\end{enumerate}
+
+\section{Related work}
+\label{sec:related}
+
+\textbf{DDSP} \citep{engel2020ddsp} extracts f0 with a pretrained CREPE model \citep{kim2018crepe} and measures A-weighted loudness. An optional encoder maps 30 MFCCs per frame through a GRU to a 16-dimensional latent $z$. A decoder predicts 100 harmonic amplitudes and 65 noise-band magnitudes at 4\ms{} frames, followed by a learned reverb. The solo-violin model has 6\,M parameters and a tiny variant 0.24\,M. DDSP is monophonic. \vtwo{} borrows its synthesis model.
+
+\textbf{RAVE} \citep{caillon2021rave} splits the waveform with a 16-band PQMF and compresses it by $2048\times$ into a 128-dimensional latent, trained first for representation and then adversarially. RAVE~v1 has 17.6\,M parameters and is non-causal by default.
+
+\textbf{BRAVE} \citep{caspe2025brave} cuts RAVE's compression ratio to 128, lowers the PQMF attenuation from 100\dB{} to 40\dB, removes the noise generator, trains causally and halves the hidden sizes, for 4.9\,M parameters at 44.1\,kHz. Its authors report under 10\ms{} of latency with about 3\ms{} of jitter.
+
+\textbf{Polyphonic pitch estimation} with harmonically stacked log-frequency spectra follows \citet{bittner2017salience} and the lightweight Basic Pitch model \citep{bittner2022basicpitch}. Our estimator is far smaller and strictly causal. Adversarial training uses multi-resolution STFT discriminators with hinge loss and feature matching, as in MelGAN \citep{kumar2019melgan}.
+
+\section{Method}
+\label{sec:method}
+
+\begin{figure*}[t]
+  \centering
+  \begin{tikzpicture}[
+      box/.style={draw, rounded corners=2pt, align=center, font=\small, minimum height=9mm, inner sep=3pt},
+      sym/.style={box, thick, fill=black!6},
+      arr/.style={-{Latex[length=2mm]}, semithick},
+      lab/.style={font=\footnotesize, align=center}]
+    \node[box] (in) {audio in};
+    \node[box, right=8mm of in] (pe) {pitch estimator\\\footnotesize 17\,k params, hop 64};
+    \node[box, right=8mm of pe] (tr) {voice tracker\\\footnotesize rule-based};
+    \node[sym, right=8mm of tr] (v) {8 voices\\\footnotesize key, gate, ages};
+    \node[box, right=8mm of v] (syn) {organ synth\\\footnotesize 511 partials + 32 bands + room};
+    \node[box, right=6mm of syn] (out) {organ};
+    \node[box, below=6mm of tr] (midi) {MIDI in};
+    \node[box, above=5mm of syn] (tim) {timbre: $z$ + 3 descriptors\\\footnotesize knobs (Manual) or slow encoder on input (Follow)};
+    \draw[arr] (in) -- (pe);
+    \draw[arr] (pe) -- (tr);
+    \draw[arr] (tr) -- (v);
+    \draw[arr] (midi) -| (v);
+    \draw[arr] (v) -- (syn);
+    \draw[arr] (syn) -- (out);
+    \draw[arr] (tim) -- (syn);
+  \end{tikzpicture}
+  \caption{Signal flow of \vtwo. The estimator passes salience and onset maps to the tracker. The shaded box is the only path from the input waveform to the synthesiser in Manual mode; it carries no continuous spectral information. In Follow mode, 11 timbre values per 42.7\ms{} frame are added.}
+  \label{fig:flow}
+\end{figure*}
+
+\Cref{fig:flow} shows the signal flow. All processing is causal at 48\,kHz. The pitch estimator and tracker run every 64 samples (750\,Hz), the synthesiser control every 128 samples (375\,Hz), and the timbre path every 2048 samples (23.4\,Hz), one frame late.
+
+\subsection{Pitch estimator}
+
+The front end has no parameters. Four causal STFTs (Hann windows of 512 to 4096 samples, hop 64) are resampled onto a log-frequency grid with 3 bins per semitone. Each log bin takes its value from the shortest window that still resolves a semitone at its frequency, so high notes react fast and low notes wait for the long window. Magnitudes in dBFS are mapped from $-100\ldots0$ to $0\ldots1$. The log spectrum is shifted by $36\log_2 h$ bins for $h\in\{\nicefrac12,1,\dots,7\}$ and stacked as 8 channels, so that a 2-D convolution can read off whether a harmonic series is present.
+
+A causal 2-D CNN of four layers (24 channels, time dilations 1, 2, 4, and one octave-wide frequency kernel) outputs salience and onset logits for MIDI 21--108 in 262 bins. It has 17\,150 parameters and a receptive field of 20\ms{} on top of the STFT window.
+
+\textbf{Synthetic, timbre-randomised training data.} The estimator never sees a real recording. Each batch is generated on the GPU with exact labels: 0--6 voices of 1--2 notes, pitch uniform over MIDI 24--96, glides and vibrato, random envelopes, and a random timbre per voice (64 harmonics with spectral tilt $k^{-0.3\ldots-2.5}$, odd-only or missing fundamental, fixed formants, inharmonicity, frequency-dependent decay), plus reverb, EQ, background noise and gain. Because timbre is random in every example, the output is invariant to it by training. The loss is weighted binary cross-entropy.
+
+\subsection{Voice tracker and the symbolic bottleneck}
+
+A rule-based tracker turns salience peaks into up to 8 voices per frame: active voices claim the nearest peak within 0.7 semitones, a voice holds its gate through gaps of up to 32\ms, and a new voice starts only after its peak has been seen in 4 consecutive frames (5.3\ms). Keys are folded by octaves into the organ's compass. Each voice is described to the synthesiser by its fractional MIDI key, a gate, the time since onset and the time since release. MIDI input produces exactly the same four arrays.
+
+This interface is the central design decision. Even if the estimator leaked timbre into its salience map, the tracker discards everything but peak positions.
+
+\subsection{Organ synthesiser}
+
+A per-voice MLP (width 192, 3 layers, 189\,k parameters) maps a 47-dimensional feature vector (a learned per-key embedding, key position, gate, five onset and four release decay features, and the shared 11-dimensional timbre conditioning) to 511 harmonic log-amplitudes and 32 noise-band log-gains per frame.
+
+The partials lie on half the key frequency. Organ ranks sound at 16$'$, 8$'$, 4$'$, 2$\nicefrac23'$ and so on, all harmonics of the 16$'$ pitch an octave below the key, so one series covers any registration. Each frame's amplitudes become a 1024-sample wavetable by inverse FFT with fixed random phases; samples are rendered by phase accumulation and a crossfade between consecutive tables, at constant cost per voice. Filtered noise models wind and chiff, and a learned 2\,s impulse response models the room.
+
+\textbf{Timbre path.} An 8-dimensional latent $z$ and three descriptors (brightness, noisiness, spread) condition the synthesiser. During training they come from an encoder applied to the target clip. At run time they are either fixed by the player (Manual) or estimated from the input at 23.4\,Hz (Follow), a deliberate, low-rate channel of 11 numbers.
+
+\subsection{Data and training}
+
+The organ data are 2\,880 renders of 10\,s from a sample-based virtual pipe organ (single stops and stop combinations), 7.6\,h for training, mixed to mono at 48\,kHz, each with its MIDI note list. The instrument is unequally tempered (up to 37 cents per pitch class), so every note's real pitch is measured from the audio and used as the synthesiser key.
+
+The two models are trained separately and meet only at the voice interface. The estimator is trained for 40\,k steps on synthetic data. The synthesiser is trained for 150\,k steps on ground-truth voices from the note lists, with a multi-resolution STFT loss and, from step 40\,k, a multi-resolution STFT discriminator with feature matching \citep{kumar2019melgan}.
+
+\begin{table*}[t]
+  \caption{What crosses from input to output in each system.}
+  \label{tab:channel}
+  \centering
+  \small
+  \begin{tabularx}{\textwidth}{l X l l}
+    \toprule
+    System & Information crossing from input to output & Frame rate & Can it carry spectral envelope? \\
+    \midrule
+    DDSP, f0 + loudness & f0, loudness & 250\,/s & no \\
+    DDSP with $z$ & f0, loudness, 16-dim $z$ from MFCCs & 250\,/s & coarsely: MFCCs are a spectral envelope \\
+    RAVE v1 & 128-dim continuous latent & $\approx$21.5\,/s (44.1\,kHz) & yes, it is trained to \\
+    BRAVE & continuous latent, compression 128 & $\approx$345\,/s (44.1\,kHz) & yes \\
+    \vone{} (ours) & 12-dim fast code + 8-dim slow latent & 750 + 23.4\,/s & yes (measured, \cref{tab:leak}) \\
+    \vtwo{} (ours), Manual & 8 $\times$ (key, gate); timers follow from the gate & 750\,/s, symbolic & no, by construction \\
+    \vtwo{} (ours), Follow & the above + 11 timbre values & + 23.4\,/s & only through 11 slow values \\
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\section{Comparison method}
+\label{sec:cmp}
+
+We compare the four systems on what crosses from input to output, timbre leakage, content, latency, polyphony and size. Every figure is labelled as \emph{measured} (by us, on our data), \emph{published} (from the baseline's paper, on its data and metric), or \emph{inferred} (from the architecture alone). No baseline was retrained on the organ data; \cref{sec:limits} discusses what this does and does not allow.
+
+\textbf{Leak test.} Three synthetic non-organ signals (a sawtooth, sung vowels, a plucked string; four notes each) are sent through the model in Manual mode (dataset-mean timbre) and in Follow mode. We report the output level above 5\,kHz relative to the input's (a copying model keeps the input's top end), a coarse \emph{transfer} score placing the output's third-octave spectrum between the input's (0\,\%) and the organ dataset's (100\,\%), and the share of output energy on harmonics of the played note.
+
+\textbf{Latency.} For \vtwo{} we measure the time from the onset of a harmonic test tone to the first synthesiser frame with an open gate. BRAVE's authors measure from excitation onset to the first detected output onset, best case over 12 signal configurations. The two are close in meaning but not identical.
+
+\section{Results}
+\label{sec:results}
+
+
+
+\begin{table}[htb]
+  \caption{Leak test (measured). HF: output level above 5\,kHz relative to the input. Transfer: 0\,\% = input spectrum, 100\,\% = organ. Pitch: share of energy on the played note's harmonics. $^{a}$Adversarial fine-tune on synthetic foreign input.}
+  \label{tab:leak}
+  \centering
+  \small
+  \begin{tabular}{lrrr}
+    \toprule
+    Model, mode & HF (dB) & Transfer & Pitch \\
+    \midrule
+    \vtwo, Manual & $\mathbf{-36.5}$ & 47\,\% & 94\,\% \\
+    \vtwo, Follow & $-30.3$ & 58\,\% & 93\,\% \\
+    \vone, Manual & $-17.5$ & 56\,\% & 98\,\% \\
+    \vone, Follow & $-8.2$ & 43\,\% & 99\,\% \\
+    \vone{} + fine-tune$^{a}$, Follow & $+2.7$ & 28\,\% & 99\,\% \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Input channel.} \Cref{tab:channel} summarises the structural argument. Only DDSP without $z$ and \vtwo{} have channels too narrow to carry a spectral envelope, and of these only \vtwo{} is polyphonic. BRAVE's short hop, which gives its low latency, also gives its latent 16 times RAVE's frame rate.
+
+\textbf{Leakage.} \Cref{tab:leak} shows the contrast between our two versions on the same data and test. \vtwo{} removes 36.5\dB{} above 5\,kHz in Manual mode, against 17.5\dB{} for \vone. A fine-tune of \vone{} on synthetic foreign input made Follow mode worse (+2.7\dB). For silent input, \vtwo{} outputs digital silence ($-240$\dB), while \vone{} produced a 750\,Hz tone at $-54.8$\,dBFS, its fast frame rate. The transfer score saturates near 50--65\,\% for \vtwo{} because a sawtooth, a vowel and a full organ registration share a similar coarse spectral tilt; the 5\,kHz level is the clearer signal.
+
+The baselines have not been leak-tested. They report content preservation on transfer from foreign input instead (\cref{tab:published}). BRAVE follows pitch and loudness far better than RAVE. For our task this is not unambiguously better: following the input envelope closely is exactly what \vone{} did while it leaked (envelope correlation 0.83--0.93, against 0.27 for \vtwo{} in Manual mode, where the organ has no dynamics).
+
+\begin{table}[htb]
+  \caption{Content preservation and timbre, published by \citet{caspe2025brave} for models trained on saxophone (Filosax) and drums; inputs are sung voice and viola.}
+  \label{tab:published}
+  \centering
+  \small
+  \begin{tabular}{lrr}
+    \toprule
+    Metric & RAVE v1 & BRAVE \\
+    \midrule
+    Pitch accuracy, voice / viola $\uparrow$ & 0.29 / 0.53 & 0.68 / 0.69 \\
+    Loudness L1, voice / viola $\downarrow$ & 33.6 / 24.7 & 9.9 / 7.6 \\
+    FAD, Filosax / drums $\downarrow$ & 44.0 / 1.5 & 9.0 / 2.2 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\textbf{Latency.} BRAVE reports about 10\ms{} for any input (10.1\ms{} and 9.8\ms{} on its two models, jitter 7.8 and 2.5\ms), against 130--440\ms{} for streamed RAVE configurations. \vtwo's audio path needs 9.3\ms{} at C6 and 33.3\ms{} at C2 (\cref{fig:latency}), plus a 2.7\ms{} fade-in, with jitter bounded by its 2.7\ms{} frame. Its MIDI path needs 2.7--5.3\ms. Low notes wait for the long STFT windows, and the 4-frame confirmation alone costs 5.3\ms{} at every pitch.
+
+\begin{figure}[htb]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+        width=\linewidth, height=5.2cm,
+        xmin=33, xmax=87, ymin=0, ymax=40,
+        xtick={36,43,48,55,60,67,72,84},
+        xticklabels={C2,G2,C3,G3,C4,G4,C5,C6},
+        ytick={0,10,20,30,40},
+        ylabel={latency (ms)}, xlabel={input pitch},
+        tick label style={font=\footnotesize}, label style={font=\footnotesize},
+        ymajorgrids, grid style={black!12},
+        axis lines=left,
+        nodes near coords, nodes near coords style={font=\scriptsize, anchor=south},
+        every node near coord/.append style={yshift=1pt}]
+      \addplot[thick, mark=*, mark size=1.6pt, color=blue!70!black]
+        coordinates {(36,33.3) (43,20.0) (48,22.7) (55,17.3) (60,17.3) (67,12.0) (72,12.0) (84,9.3)};
+      \addplot[dashed, black!60, nodes near coords={}] coordinates {(33,10) (87,10)};
+      \node[font=\scriptsize, black!70, anchor=north west] at (axis cs:34,9.5) {BRAVE, published ($\approx$10\,ms)};
+    \end{axis}
+  \end{tikzpicture}
+  \caption{\vtwo{} audio-path latency (measured, onset to first open gate, harmonic test tones) against the latency reported for BRAVE.}
+  \label{fig:latency}
+\end{figure}
+
+\textbf{Polyphony and size.} DDSP follows one f0. RAVE and BRAVE reproduce mixtures implicitly, as waveforms, without note structure; BRAVE has not been evaluated on polyphonic input. \vtwo{} reduces a mix to up to 8 explicit voices (4.6 on average on a 99\,s full mix). It has 0.85\,M parameters, against 4.9\,M for BRAVE, 17.6\,M for RAVE~v1 and 6\,M for DDSP's solo-violin model. Its compute is about 4\,GMAC per second of audio, dominated by the pitch estimator.
+
+\section{Discussion}
+\label{sec:discussion}
+
+The four systems answer different questions. RAVE and BRAVE ask how faithfully an input gesture can be re-rendered in a learned timbre; DDSP asks how a few interpretable controls can drive a realistic instrument; \vtwo{} asks how to make one instrument play whatever comes in without the input's sound coming along. For the third question, four training-side fixes on \vone{} (code noise, a smaller code, timbre augmentation, adversarial training on foreign input) did not close the leak, and the change of architecture did. We read this as evidence that the width of the input channel decides more than the objective.
+
+\textbf{Where \vtwo{} is ahead.} Its input channel is symbolic, so the synthesiser has nothing to copy. It is polyphonic with note structure, so a mix becomes organ notes with real pitches that can also drive other instruments as MIDI. It reproduces the organ's unequal temperament from MIDI and plays any tuning from tracked audio. It is the smallest of the four.
+
+\textbf{Where \vtwo{} is behind.} BRAVE's latency is lower and independent of pitch; \vtwo{} matches it only near C6. \vtwo{} discards everything the input does within a note (dynamics, vibrato depth, articulation), which suits an organ but not a general instrument. Its errors are discrete: a wrong pitch is a clean wrong note, and repeated notes on one key merge because the onset head rarely fires on real material. It is organ-specific, while the RAVE family learns any sound, including drums, where a pitch bottleneck makes no sense.
+
+\textbf{DDSP is the closest relative.} Without $z$, DDSP has a similar bottleneck and also forgoes input timbre. \vtwo{} extends the idea to polyphony through a tracker, drops loudness, and trains its pitch estimator to be blind to timbre. BRAVE's lesson in turn applies to \vtwo: its latency is set by the front end (long windows, confirmation), not by the network, so a dedicated bass path is where the next milliseconds lie.
+
+\section{Limitations and proposed evaluation}
+\label{sec:limits}
+
+This comparison is analytical. No baseline was trained on the organ data, so every baseline figure comes from another dataset, sample rate and metric, and the baselines' leakage is inferred rather than measured. \vone{} is our only measured RAVE-like model, and it differs from BRAVE in its decoder, conditioning and slow path. Latency methods differ, and no listening test has been run for any system.
+
+A head-to-head study would train all four systems on the same 7.6\,h of organ data and evaluate them with (1) the leak test above plus a classifier-based organ-or-not score; (2) note-level F1 against the MIDI of a polyphonic test set; (3) BRAVE's latency protocol applied to every model; (4) FAD on foreign input against the organ validation set and a MUSHRA-style test with separate scales for ``sounds like the organ'' and ``plays the right notes''; and (5) real-time factor on one CPU core at a 128-sample block. The main open question is whether BRAVE, trained on organ data, leaks as \vone{} did. The architecture predicts that it will.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+For making one instrument play arbitrary input, a symbolic, timbre-blind bottleneck is the decisive design choice. \vtwo{} removes 36.5\dB{} of the input's top end, against 17.5\dB{} for its autoencoder predecessor, is polyphonic and note-structured, and needs 0.85\,M parameters. BRAVE remains better at what it was designed for: low, pitch-independent latency and faithful following of the input gesture.
+
+\section*{Author Declarations}
+
+% TODO (author): write this section yourself. AIMC 2027's AI Use Policy requires
+% disclosing generative-AI use in text, code, images or other content, naming the
+% tools, their purpose and the parts affected, and says AI assistance should be
+% limited to presentation; authors must develop and take responsibility for the
+% ideas, analysis and conclusions. Describe accurately how AI tools were used in
+% this project and in this paper. The sentence below is a placeholder only.
+\textbf{Use of AI.} [To be completed by the author: which generative-AI tools were used, for what purpose, and which parts of the code, experiments and text they affected.]
+
+\textbf{Conflicts of interest.} None.
+
+\textbf{Ethics.} The organ recordings are renders of a virtual instrument; no human participants or third-party recordings were used for training.
+
+\renewcommand*{\bibfont}{\small}
+\printbibliography
+
+\end{document}
